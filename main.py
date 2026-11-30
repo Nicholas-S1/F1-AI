@@ -1,5 +1,6 @@
 
 import math
+import random
 import time
 from collections import deque
 
@@ -11,6 +12,8 @@ from sensors import draw_sensors, get_sensor_readings
 from agent import QLearningAgent, get_state
 from progress import ProgressTracker
 from memory import save_memory, load_memory, reset_memory
+from best_attempt import keep_best
+from route_learning import choose_route, update_route
 
 
 # ==========================================
@@ -46,7 +49,7 @@ FRAME_BUDGET = 1 / 60 * 0.85
 # Exploration (epsilon) shrinks by this factor after
 # every attempt, down to MIN_EPSILON
 EPSILON_DECAY = 0.999
-MIN_EPSILON = 0.05
+MIN_EPSILON = 0.01
 
 
 # ==========================================
@@ -112,6 +115,8 @@ class Racer:
         self.learning_updates = 0
         self.last_reward = 0.0
 
+        self.best_attempts = {}
+        self.route_stats = {}
         self.reset_race_stats()
         self.restart_attempt()
 
@@ -126,6 +131,12 @@ class Racer:
         self.split_reference = {}
         self.last_split_delta = None
 
+        self.shortcut_attempts = 0
+        self.first_shortcut = None
+        self.shortcut_streak = 0
+        self.best_shortcut_fraction = 0.0
+        self.eval_shortcut_laps = 0
+        self.training_attempts = 0
         self.eval_attempts = 0
         self.eval_laps = 0
         self.eval_progress = deque(maxlen=100)
@@ -138,6 +149,15 @@ class Racer:
     def clear_attempt(self):
         self.current_progress = 0.0
         self.rewarded_distance = 0.0
+        self.attempt_actions = []
+        self.attempt_time = 0.0
+        self.route_choice = None
+        self.used_shortcut = False
+        self.shortcut_rewarded = False
+        self.visited_shortcut = False
+        self.shortcut_fraction = 0.0
+        self.shortcut_milestones = set()
+        self.attempt_speed = self.car.max_speed
         self.cancel_decision()
 
     def cancel_decision(self):
@@ -178,6 +198,7 @@ status_message = ""
 # known action (no random exploration) and do not
 # learn, so we can measure what they have really learned.
 eval_mode = False
+replay_best = True
 
 
 # ==========================================
@@ -204,42 +225,35 @@ def observe_car(racer):
     else:
         speed_state = "fast"
 
-    # Locate the checkpoint to aim for
+    # Track-specific observations prevent incompatible forks sharing Q-values.
     checkpoint_count = len(track.checkpoints)
-
-    if car.next_checkpoint < checkpoint_count:
-        options = track.checkpoint_options[car.next_checkpoint]
-
-        # On the shortcut, aim for the checkpoint where
-        # it rejoins instead of the skipped ones
-        if racer.progress.on_shortcut():
-            target_index = options[-1]
-        else:
-            target_index = options[0]
-    else:
-        target_index = 0
-
-    target = pygame.Vector2(track.checkpoints[target_index])
-
-    direction = target - car.position
-
-    target_angle = math.atan2(direction.y, direction.x)
-
-    angle_difference = (
-        target_angle - car.angle + math.pi
-    ) % (2 * math.pi) - math.pi
-
-    if angle_difference < -0.25:
-        direction_state = "left"
-    elif angle_difference > 0.25:
-        direction_state = "right"
-    else:
-        direction_state = "straight"
-
-    return sensor_state + (
-        speed_state,
-        direction_state
-    )
+    target_index = car.next_checkpoint if car.next_checkpoint < checkpoint_count else 0
+    target = track.checkpoints[target_index]
+    route_state = "normal"
+    shortcut_stage = -1
+    if track.shortcut_range:
+        start, end = track.shortcut_range
+        along = racer.progress.previous
+        if racer.route_choice is None and start - 150 <= along <= start + 55:
+            record = racer.best_attempts.get(track.name, {}) if eval_mode and replay_best else {}
+            stats = racer.route_stats.get(track.name, {})
+            racer.route_choice = record.get("route") or choose_route(stats, not eval_mode)
+        if racer.route_choice == "shortcut" and start - 150 <= along <= end + 35:
+            route_state = "shortcut_v2"
+            # Follow a moving lookahead on the actual shortcut polyline.
+            # A nearest point is used even before the road branches.
+            i = min(range(len(track.shortcut)), key=lambda j: car.position.distance_to(track.shortcut[j]))
+            shortcut_stage = min(19, i * 20 // len(track.shortcut))
+            target = track.shortcut[min(i + 9, len(track.shortcut) - 1)]
+        elif racer.route_choice == "normal" and start - 150 <= along <= end + 35:
+            route_state = "normal_fork_v2"
+    direction = pygame.Vector2(target) - car.position
+    diff = (math.atan2(direction.y, direction.x) - car.angle + math.pi) % (2 * math.pi) - math.pi
+    direction_state = "left" if diff < -0.18 else "right" if diff > 0.18 else "straight"
+    if route_state == "shortcut_v2":
+        # Finer heading information only for the new shortcut policy.
+        direction_state = max(-6, min(6, round(diff / 0.15)))
+    return sensor_state + (speed_state, direction_state, route_state, shortcut_stage, track.name)
 
 
 # ==========================================
@@ -290,10 +304,18 @@ def training_step(racer, dt):
 
         racer.decision_state = observe_car(racer)
 
-        racer.current_action = agent.choose_action(
-            racer.decision_state,
-            greedy=eval_mode
-        )
+        record = racer.best_attempts.get(track.name) if eval_mode and replay_best else None
+        if record and len(racer.attempt_actions) < len(record["actions"]):
+            racer.current_action = record["actions"][len(racer.attempt_actions)]
+        else:
+            # Keep exploration alive at forks while learning; evaluation is greedy.
+            local_exploration = (not eval_mode and racer.decision_state[-3] == "shortcut_v2"
+                                 and random.random() < max(0.0, 0.20 - agent.epsilon))
+            if local_exploration:
+                racer.current_action = random.choice(agent.actions)
+            else:
+                racer.current_action = agent.choose_action(racer.decision_state, greedy=eval_mode)
+        racer.attempt_actions.append(racer.current_action)
 
         car.apply_action(racer.current_action)
 
@@ -303,12 +325,14 @@ def training_step(racer, dt):
     # STEP 2: Move the car
     old_position = car.position.copy()
 
+    previous_checkpoint = car.next_checkpoint
+    racer.attempt_time += dt
     result = car.update(dt)
 
     racer.decision_timer += dt
 
     # STEP 3: Calculate reward
-    reward = -0.1 * dt
+    reward = -2.0 * dt
 
     if result not in ("crash", "finish", "timeout"):
 
@@ -317,6 +341,34 @@ def training_step(racer, dt):
         new_progress, racer.current_progress = (
             racer.progress.update(car.position, movement_distance)
         )
+
+        if racer.route_choice == "shortcut" and track.shortcut_range:
+            start, end = track.shortcut_range
+            if start - 150 <= racer.progress.previous <= end:
+                # Dense guidance: reward heading toward the next curved-road point.
+                i = min(range(len(track.shortcut)), key=lambda j: car.position.distance_to(track.shortcut[j]))
+                target = pygame.Vector2(track.shortcut[min(i + 9, len(track.shortcut) - 1)])
+                direction = target - car.position
+                if direction.length_squared() > 1:
+                    heading = pygame.Vector2(math.cos(car.angle), math.sin(car.angle))
+                    reward += 8.0 * dt * heading.dot(direction.normalize())
+        if track.shortcut_range and racer.progress.on_shortcut():
+            start, end = track.shortcut_range
+            fraction = max(0.0, min(1.0, (racer.progress.previous - start) / (end - start)))
+            # Require forward motion and ordered milestones, each paid only once.
+            if new_progress > 0:
+                for threshold, bonus in ((0.10, 10), (0.25, 10), (0.50, 15), (0.75, 20), (0.90, 0)):
+                    if threshold in racer.shortcut_milestones:
+                        continue
+                    if threshold <= fraction:
+                        racer.shortcut_milestones.add(threshold)
+                        reward += bonus
+                    else:
+                        break
+                racer.shortcut_fraction = max(racer.shortcut_fraction, fraction)
+                if not eval_mode:
+                    racer.best_shortcut_fraction = max(racer.best_shortcut_fraction, fraction)
+                racer.visited_shortcut = 0.90 in racer.shortcut_milestones
 
         # Limit reward to valid checkpoint region
         # (on a shortcut track: up to the checkpoint
@@ -344,6 +396,18 @@ def training_step(racer, dt):
         )
 
     if result == "checkpoint":
+        # Only credit the shortcut after traversing it and legally skipping checkpoints.
+        if (track.shortcut_range and racer.visited_shortcut
+                and car.reached_checkpoint == max(track.skippable) + 1
+                and car.reached_checkpoint > previous_checkpoint):
+            racer.used_shortcut = True
+            if not racer.shortcut_rewarded:
+                # Replace rewards for checkpoints bypassed, plus shortcut bonus.
+                reward += 50 + 25 * (car.reached_checkpoint - previous_checkpoint)
+                racer.shortcut_rewarded = True
+                racer.shortcut_fraction = 1.0
+                if not eval_mode:
+                    racer.best_shortcut_fraction = 1.0
         reward += 25
         reward += split_reward(
             racer, car.reached_checkpoint, car.lap_time
@@ -404,6 +468,25 @@ def training_step(racer, dt):
         if result == "finish":
             attempt_progress = 100.0
 
+        if not eval_mode:
+            racer.training_attempts += 1
+            if racer.route_choice is not None:
+                update_route(racer.route_stats.setdefault(track.name, {}), racer.route_choice,
+                             agent.learning_rate, result == "finish", racer.used_shortcut, racer.attempt_time)
+            racer.shortcut_attempts += int(racer.used_shortcut)
+            if racer.used_shortcut:
+                if racer.first_shortcut is None:
+                    racer.first_shortcut = racer.training_attempts
+                racer.shortcut_streak += 1
+            else:
+                racer.shortcut_streak = 0
+            # Only record runs with a fixed top speed, so replay is reproducible.
+            if racer.attempt_speed == car.max_speed:
+                candidate = {"finished": result == "finish", "progress": attempt_progress,
+                             "time": racer.attempt_time, "actions": list(racer.attempt_actions),
+                             "max_speed": car.max_speed, "shortcut": racer.used_shortcut, "route": racer.route_choice}
+                racer.best_attempts[track.name] = keep_best(racer.best_attempts.get(track.name), candidate)
+
         if eval_mode:
             # Keep evaluation results separate
             # from the training statistics
@@ -412,6 +495,7 @@ def training_step(racer, dt):
 
             if result == "finish":
                 racer.eval_laps += 1
+                racer.eval_shortcut_laps += int(racer.used_shortcut)
         else:
             racer.recent_progress.append(attempt_progress)
 
@@ -427,8 +511,7 @@ def training_step(racer, dt):
         # Car.update() already reset the car
         racer.progress.reset(car.position)
 
-        racer.current_progress = 0.0
-        racer.rewarded_distance = 0.0
+        racer.clear_attempt()
 
         # Gradually reduce random exploration
         # (only while training)
@@ -457,6 +540,7 @@ def adjust_top_speed(racer, change):
     car.max_speed = max(
         MIN_TOP_SPEED, min(MAX_TOP_SPEED, car.max_speed + change)
     )
+    racer.restart_attempt()
 
 
 def change_track(new_index):
@@ -469,6 +553,10 @@ def change_track(new_index):
     # lap times and split references are per track
     for racer in racers:
         racer.set_track(track)
+        if eval_mode:
+            record = racer.best_attempts.get(track.name) if replay_best else None
+            racer.car.max_speed = record["max_speed"] if record else racer.training_speed
+            racer.restart_attempt()
 
 
 def racer_at(position):
@@ -511,7 +599,7 @@ def draw_sidebar():
     x = x0 + 14
     y = 10
 
-    title = "EVALUATION (no learning)" if eval_mode else "TRAINING"
+    title = ("BEST REPLAY / EVAL" if replay_best else "GREEDY POLICY EVAL") if eval_mode else "TRAINING"
     y += draw_text(f"F1 Q-LEARNING {title}", (x, y), use_font=font) + 2
     y += draw_text(
         f"Track: {track.name}  ({track.length / TRACKS[0].length:.2f}x)",
@@ -590,7 +678,13 @@ def draw_sidebar():
         f"Progress: {racer.current_progress:.1f}%   Best: {racer.best_progress:.1f}%",
         f"Avg Progress (100): {racer.average_progress:.1f}%",
         f"Lap Time: {car.lap_time:.2f}s   Best: {format_time(car.best_lap)}",
-        f"Last Split vs Ref: {split_text}",
+        f"Shortcuts: {racer.shortcut_attempts}/{racer.training_attempts}  Streak: {racer.shortcut_streak}",
+        f"Shortcut depth: {racer.shortcut_fraction:.0%} / best {racer.best_shortcut_fraction:.0%}",
+        f"Route: {racer.route_choice or '--'}",
+        "Route trials N/S: " + "/".join(str(racer.route_stats.get(track.name, {}).get(r, {}).get("attempts", 0)) for r in ("normal", "shortcut")),
+        "Route laps N/S: " + "/".join(str(racer.route_stats.get(track.name, {}).get(r, {}).get("laps", 0)) for r in ("normal", "shortcut")),
+        f"Eval shortcut laps: {racer.eval_shortcut_laps}/{racer.eval_attempts}",
+        f"Best replay: {format_time(racer.best_attempts.get(track.name, {}).get('time'))} " + ("lap" if racer.best_attempts.get(track.name, {}).get("finished") else "partial" if track.name in racer.best_attempts else "(none)"),
         f"Speed: {car.speed:.0f}   Action: {racer.current_action}",
         f"Last Reward: {racer.last_reward:.2f}",
         f"States: {len(agent.q_table)}   Updates: {racer.learning_updates}",
@@ -609,7 +703,8 @@ def draw_sidebar():
         "(hold Shift for bigger steps)",
         "A: Copy selected settings to all",
         "T: Next track   1-6: Sim speed",
-        "SPACE: Pause   E: Eval mode",
+        "SPACE: Pause   E: Best replay",
+        "G: Greedy policy eval",
         "S: Save  L: Load  M: Reset  ESC: Quit",
     ]
 
@@ -676,7 +771,10 @@ while running:
 
                     for r in racers:
                         # Cancel the action currently in progress
-                        r.cancel_decision()
+                        r.best_attempts.clear()
+                        r.route_stats.clear()
+                        r.reset_race_stats()
+                        r.restart_attempt()
 
                         # Clear learning statistics
                         r.learning_updates = 0
@@ -714,7 +812,7 @@ while running:
                 selected = (selected + step) % len(racers)
 
             # PER-CAR LEARNING RATE
-            elif event.key in (pygame.K_UP, pygame.K_DOWN):
+            elif not eval_mode and event.key in (pygame.K_UP, pygame.K_DOWN):
                 change = LEARNING_RATE_STEP * (5 if shift else 1)
                 if event.key == pygame.K_DOWN:
                     change = -change
@@ -725,7 +823,7 @@ while running:
                 )
 
             # PER-CAR TOP SPEED
-            elif event.key in (pygame.K_LEFT, pygame.K_RIGHT):
+            elif not eval_mode and event.key in (pygame.K_LEFT, pygame.K_RIGHT):
                 change = TOP_SPEED_STEP * (5 if shift else 1)
                 if event.key == pygame.K_LEFT:
                     change = -change
@@ -735,10 +833,11 @@ while running:
                 )
 
             # COPY SELECTED CAR'S SETTINGS TO ALL CARS
-            elif event.key == pygame.K_a:
+            elif not eval_mode and event.key == pygame.K_a:
                 for r in racers:
                     r.agent.learning_rate = racer.agent.learning_rate
                     r.car.max_speed = racer.car.max_speed
+                    r.restart_attempt()
                 status_message = f"Car {racer.number} settings -> all"
 
             # NEXT TRACK
@@ -747,19 +846,19 @@ while running:
                 status_message = f"Track: {track.name}"
 
             # SAVE MEMORY
-            elif event.key == pygame.K_s:
+            elif not eval_mode and event.key == pygame.K_s:
                 paused = True
 
                 save_memory(
                     [r.agent for r in racers],
-                    [{"max_speed": r.car.max_speed} for r in racers]
+                    [{"max_speed": r.car.max_speed, "best_attempts": r.best_attempts, "route_stats": r.route_stats} for r in racers]
                 )
 
                 status_message = f"SAVED {len(racers)} cars"
                 print(status_message)
 
             # LOAD MEMORY
-            elif event.key == pygame.K_l:
+            elif not eval_mode and event.key == pygame.K_l:
                 paused = True
 
                 extras = load_memory([r.agent for r in racers])
@@ -771,7 +870,9 @@ while running:
 
                         # Cancel the old action so the
                         # next action uses loaded values
-                        r.cancel_decision()
+                        r.best_attempts = extra.get("best_attempts", {})
+                        r.route_stats = extra.get("route_stats", {})
+                        r.restart_attempt()
 
                     status_message = f"LOADED {len(racers)} cars"
                 else:
@@ -780,26 +881,37 @@ while running:
                 print(status_message)
 
             # TOGGLE EVALUATION MODE
-            elif event.key == pygame.K_e:
-                eval_mode = not eval_mode
+            elif event.key in (pygame.K_e, pygame.K_g):
+                requested_replay = event.key == pygame.K_e
+                was_eval = eval_mode
+                eval_mode = not eval_mode or replay_best != requested_replay
+                replay_best = requested_replay
 
                 # Start fresh attempts so the result
                 # is not mixed between the two modes
                 for r in racers:
+                    if eval_mode:
+                        if not was_eval:
+                            r.training_speed = r.car.max_speed
+                        record = r.best_attempts.get(track.name) if replay_best else None
+                        r.car.max_speed = record["max_speed"] if record else r.training_speed
+                    else:
+                        r.car.max_speed = r.training_speed
                     r.restart_attempt()
 
                     if eval_mode:
                         r.eval_attempts = 0
                         r.eval_laps = 0
+                        r.eval_shortcut_laps = 0
                         r.eval_progress.clear()
 
                 status_message = (
-                    "EVAL mode (no learning)" if eval_mode
+                    ("EVAL: best replay / greedy fallback" if replay_best else "EVAL: greedy policy") if eval_mode
                     else "TRAINING mode"
                 )
 
             # REQUEST MEMORY RESET
-            elif event.key == pygame.K_m:
+            elif not eval_mode and event.key == pygame.K_m:
                 paused = True
                 confirm_reset = True
                 status_message = "Reset memory? Y / N"
