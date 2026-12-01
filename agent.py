@@ -92,8 +92,12 @@ def get_state(sensor_distances):
             category = "near"
         elif distance <= 80:
             category = "medium"
-        else:
+        elif distance <= 150:
             category = "far"
+        else:
+            # Only the long-range sensors (up to 300)
+            # can see this far
+            category = "very_far"
 
         state.append(category)
 

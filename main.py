@@ -12,7 +12,7 @@ from sensors import draw_sensors, get_sensor_readings
 from agent import QLearningAgent, get_state
 from progress import ProgressTracker
 from memory import save_memory, load_memory, reset_memory
-from best_attempt import keep_best
+from best_attempt import keep_best, replay_action
 from route_learning import choose_route, update_route
 
 
@@ -51,6 +51,14 @@ FRAME_BUDGET = 1 / 60 * 0.85
 EPSILON_DECAY = 0.999
 MIN_EPSILON = 0.01
 
+# How far ahead the AI looks when valuing an action.
+# It plans roughly 1 / (1 - DISCOUNT_FACTOR) decisions
+# ahead (one decision every DECISION_INTERVAL seconds):
+#   0.95 -> ~20 decisions = ~2 s
+#   0.98 -> ~50 decisions = ~5 s
+#   0.99 -> ~100 decisions = ~10 s
+DISCOUNT_FACTOR = 0.98
+
 
 # ==========================================
 # RACE SETTINGS
@@ -72,9 +80,17 @@ LEARNING_RATE_STEP = 0.01
 MIN_LEARNING_RATE = 0.01
 MAX_LEARNING_RATE = 1.0
 
+# Each car's top speed can be set anywhere on this
+# scale with Left/Right (Shift for steps of 50)
 TOP_SPEED_STEP = 10
-MIN_TOP_SPEED = 80
-MAX_TOP_SPEED = 400
+MIN_TOP_SPEED = 0
+MAX_TOP_SPEED = 300
+
+# What the AI sees of its speed: SPEED_STATE_COUNT bands
+# of SPEED_STATE_STEP each (0-50, 50-100 ... 250-300).
+# Anything faster than the last band counts as the last band.
+SPEED_STATE_STEP = 50
+SPEED_STATE_COUNT = 6
 
 # SPLIT-TIME REWARD
 # When a car reaches a checkpoint (or the finish), its
@@ -93,6 +109,16 @@ SPLIT_MEMORY = 0.3
 SPLIT_REWARD_PER_SECOND = 5.0
 SPLIT_REWARD_CAP = 10.0
 
+# SHORTCUT CRASH PENALTY
+# Crashing on the shortcut costs the car's speed at the
+# moment of the crash (times this factor) instead of the
+# normal -40. At 0.25 a crash at 160 costs the same as a
+# normal crash (-40); at 280 it costs -70, at 80 only -20,
+# so going too fast into the shortcut is what hurts most.
+# (1.0 = the full speed, e.g. -200 at 200: very harsh.)
+CRASH_PENALTY = 40
+SHORTCUT_CRASH_PENALTY_PER_SPEED = 0.25
+
 
 # ==========================================
 # ONE RACER = CAR + ITS OWN Q-LEARNING AGENT
@@ -106,7 +132,7 @@ class Racer:
 
         self.agent = QLearningAgent(
             learning_rate=learning_rate,
-            discount_factor=0.95,
+            discount_factor=DISCOUNT_FACTOR,
             epsilon=1.0
         )
 
@@ -205,6 +231,118 @@ replay_best = True
 # OBSERVE AI STATE
 # ==========================================
 
+def get_speed_state(speed):
+    """Speed band the AI sees, e.g. "100-150"."""
+    band = min(int(speed // SPEED_STATE_STEP), SPEED_STATE_COUNT - 1)
+    low = band * SPEED_STATE_STEP
+    return f"{low}-{low + SPEED_STATE_STEP}"
+
+
+def in_shortcut_zone(racer):
+    """True while the car is on the shortcut, or heading
+    into it after choosing the shortcut route."""
+    track = racer.car.track
+
+    if not track.shortcut_range:
+        return False
+
+    if racer.progress.on_shortcut():
+        return True
+
+    start, end = track.shortcut_range
+    return (
+        racer.route_choice == "shortcut"
+        and start - 150 <= racer.progress.previous <= end
+    )
+
+
+# How far ahead along the shortcut road the car aims
+# (in smoothed shortcut points, ~5 px each)
+SHORTCUT_LOOKAHEAD = 9
+
+# How close (px) to the junction the car gets before it
+# starts turning into the shortcut
+SHORTCUT_TURN_IN = 60
+
+
+def shortcut_aim_point(racer):
+    """Point on the shortcut road to steer toward, or None
+    when the car isn't following the shortcut route."""
+    car = racer.car
+    track = car.track
+
+    if racer.route_choice != "shortcut" or not track.shortcut_range:
+        return None
+
+    start, end = track.shortcut_range
+    if not start - 150 <= racer.progress.previous <= end + 35:
+        return None
+
+    # Nearest shortcut point (cached: this is called more
+    # than once per step at the same position)
+    key = (car.position.x, car.position.y)
+    cache = getattr(racer, "_aim_cache", None)
+    if cache and cache[0] == key:
+        return cache[1]
+
+    path = track.shortcut
+    px, py = key
+
+    # Still on the main road and not yet at the junction:
+    # aim at the junction itself, so the car stays on the
+    # road instead of cutting the corner into the curb
+    if not racer.progress.on_shortcut():
+        jx, jy = path[0]
+        if (jx - px) ** 2 + (jy - py) ** 2 > SHORTCUT_TURN_IN ** 2:
+            racer._aim_cache = (key, path[0])
+            return path[0]
+
+    nearest = min(
+        range(len(path)),
+        key=lambda j: (path[j][0] - px) ** 2 + (path[j][1] - py) ** 2
+    )
+    aim = path[min(nearest + SHORTCUT_LOOKAHEAD, len(path) - 1)]
+
+    racer._aim_cache = (key, aim)
+    return aim
+
+
+def crash_penalty(speed, on_shortcut):
+    """How much a crash costs: the speed at the crash on
+    the shortcut, the normal flat penalty elsewhere."""
+    if on_shortcut:
+        return speed * SHORTCUT_CRASH_PENALTY_PER_SPEED
+
+    return CRASH_PENALTY
+
+
+# Penalty for driving backwards past a checkpoint the car
+# already reached this lap (the same size as the reward
+# for reaching a checkpoint, so going back and forth
+# never pays)
+BACKWARDS_CHECKPOINT_PENALTY = 25
+
+
+def backwards_checkpoint_penalty(racer, along_before, along_after):
+    """Penalty if the car just moved backwards past one of
+    the checkpoints it has already reached this lap."""
+    track = racer.car.track
+
+    # Not moving backwards, or a jump across the
+    # start/finish line or between road sections
+    if along_after >= along_before or along_before - along_after > track.length / 2:
+        return 0.0
+
+    penalty = 0.0
+
+    # Checkpoint 0 is the start/finish line itself
+    for index in range(1, racer.car.next_checkpoint):
+        if along_after < track.checkpoint_distances[index] <= along_before:
+            penalty += BACKWARDS_CHECKPOINT_PENALTY
+
+    return penalty
+
+
 def observe_car(racer):
     car = racer.car
     track = car.track
@@ -217,43 +355,36 @@ def observe_car(racer):
 
     sensor_state = get_state(distances)
 
-    # Categorize speed
-    if car.speed < 60:
-        speed_state = "slow"
-    elif car.speed < 140:
-        speed_state = "medium"
-    else:
-        speed_state = "fast"
+    speed_state = get_speed_state(car.speed)
 
-    # Track-specific observations prevent incompatible forks sharing Q-values.
+    # Which way to steer: the next checkpoint, or a point
+    # further along the shortcut if that route was chosen.
+    # The route only changes WHERE the car aims, not the
+    # state labels, so the fork area reuses everything the
+    # car has learned about driving elsewhere.
     checkpoint_count = len(track.checkpoints)
     target_index = car.next_checkpoint if car.next_checkpoint < checkpoint_count else 0
     target = track.checkpoints[target_index]
-    route_state = "normal"
-    shortcut_stage = -1
+
     if track.shortcut_range:
-        start, end = track.shortcut_range
+        start = track.shortcut_range[0]
         along = racer.progress.previous
+
+        # Decide the route once per attempt, just before the fork
         if racer.route_choice is None and start - 150 <= along <= start + 55:
             record = racer.best_attempts.get(track.name, {}) if eval_mode and replay_best else {}
             stats = racer.route_stats.get(track.name, {})
             racer.route_choice = record.get("route") or choose_route(stats, not eval_mode)
-        if racer.route_choice == "shortcut" and start - 150 <= along <= end + 35:
-            route_state = "shortcut_v2"
-            # Follow a moving lookahead on the actual shortcut polyline.
-            # A nearest point is used even before the road branches.
-            i = min(range(len(track.shortcut)), key=lambda j: car.position.distance_to(track.shortcut[j]))
-            shortcut_stage = min(19, i * 20 // len(track.shortcut))
-            target = track.shortcut[min(i + 9, len(track.shortcut) - 1)]
-        elif racer.route_choice == "normal" and start - 150 <= along <= end + 35:
-            route_state = "normal_fork_v2"
+
+        aim = shortcut_aim_point(racer)
+        if aim is not None:
+            target = aim
+
     direction = pygame.Vector2(target) - car.position
     diff = (math.atan2(direction.y, direction.x) - car.angle + math.pi) % (2 * math.pi) - math.pi
     direction_state = "left" if diff < -0.18 else "right" if diff > 0.18 else "straight"
-    if route_state == "shortcut_v2":
-        # Finer heading information only for the new shortcut policy.
-        direction_state = max(-6, min(6, round(diff / 0.15)))
-    return sensor_state + (speed_state, direction_state, route_state, shortcut_stage, track.name)
+
+    return sensor_state + (speed_state, direction_state)
 
 
 # ==========================================
@@ -304,12 +435,16 @@ def training_step(racer, dt):
 
         racer.decision_state = observe_car(racer)
 
+        # Best-attempt replay (E): play back the recorded
+        # actions of this car's best run on this track
         record = racer.best_attempts.get(track.name) if eval_mode and replay_best else None
-        if record and len(racer.attempt_actions) < len(record["actions"]):
-            racer.current_action = record["actions"][len(racer.attempt_actions)]
+        replayed = replay_action(record, len(racer.attempt_actions))
+
+        if replayed is not None:
+            racer.current_action = replayed
         else:
             # Keep exploration alive at forks while learning; evaluation is greedy.
-            local_exploration = (not eval_mode and racer.decision_state[-3] == "shortcut_v2"
+            local_exploration = (not eval_mode and shortcut_aim_point(racer) is not None
                                  and random.random() < max(0.0, 0.20 - agent.epsilon))
             if local_exploration:
                 racer.current_action = random.choice(agent.actions)
@@ -327,6 +462,12 @@ def training_step(racer, dt):
 
     previous_checkpoint = car.next_checkpoint
     racer.attempt_time += dt
+
+    # Car.update() resets the car on a crash, so note
+    # where it was and how fast it went beforehand
+    speed_before = car.speed
+    was_in_shortcut_zone = in_shortcut_zone(racer)
+
     result = car.update(dt)
 
     racer.decision_timer += dt
@@ -338,16 +479,26 @@ def training_step(racer, dt):
 
         movement_distance = (car.position - old_position).length()
 
+        along_before = racer.progress.previous
+
         new_progress, racer.current_progress = (
             racer.progress.update(car.position, movement_distance)
         )
 
+        # (skipped when the tracker jumped between road
+        # sections, e.g. at the shortcut junction)
+        jump_limit = movement_distance * track.max_distance_scale + 10
+        if abs(racer.progress.previous - along_before) <= jump_limit:
+            reward -= backwards_checkpoint_penalty(
+                racer, along_before, racer.progress.previous
+            )
+
         if racer.route_choice == "shortcut" and track.shortcut_range:
             start, end = track.shortcut_range
-            if start - 150 <= racer.progress.previous <= end:
+            aim = shortcut_aim_point(racer)
+            if aim is not None and start - 150 <= racer.progress.previous <= end:
                 # Dense guidance: reward heading toward the next curved-road point.
-                i = min(range(len(track.shortcut)), key=lambda j: car.position.distance_to(track.shortcut[j]))
-                target = pygame.Vector2(track.shortcut[min(i + 9, len(track.shortcut) - 1)])
+                target = pygame.Vector2(aim)
                 direction = target - car.position
                 if direction.length_squared() > 1:
                     heading = pygame.Vector2(math.cos(car.angle), math.sin(car.angle))
@@ -414,7 +565,7 @@ def training_step(racer, dt):
         )
 
     elif result == "crash":
-        reward -= 40
+        reward -= crash_penalty(speed_before, was_in_shortcut_zone)
 
     elif result == "finish":
         reward += 200
@@ -472,7 +623,8 @@ def training_step(racer, dt):
             racer.training_attempts += 1
             if racer.route_choice is not None:
                 update_route(racer.route_stats.setdefault(track.name, {}), racer.route_choice,
-                             agent.learning_rate, result == "finish", racer.used_shortcut, racer.attempt_time)
+                             agent.learning_rate, result == "finish", racer.used_shortcut, racer.attempt_time,
+                             attempt_progress)
             racer.shortcut_attempts += int(racer.used_shortcut)
             if racer.used_shortcut:
                 if racer.first_shortcut is None:
@@ -866,7 +1018,11 @@ while running:
                 if extras:
                     for r, extra in zip(racers, extras):
                         if "max_speed" in extra:
-                            r.car.max_speed = extra["max_speed"]
+                            # Older saves may be outside today's range
+                            r.car.max_speed = max(
+                                MIN_TOP_SPEED,
+                                min(MAX_TOP_SPEED, extra["max_speed"])
+                            )
 
                         # Cancel the old action so the
                         # next action uses loaded values
